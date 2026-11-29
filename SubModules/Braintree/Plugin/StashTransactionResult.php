@@ -49,6 +49,25 @@ class StashTransactionResult
             if (isset($object->message)) {
                 $stash['message'] = (string)$object->message;
             }
+            // validation errors (a sale refused before any transaction): their codes, read through __get because the
+            // SDK's Error\Validation has no __isset (`??` and isset() never see them); waiverdamage reads them
+            $codes = [];
+            try {
+                $errors = $object->errors ?? null;
+                if (is_object($errors) && method_exists($errors, 'deepAll')) {
+                    foreach ((array)$errors->deepAll() as $error) {
+                        $code = is_object($error) ? (string)$error->code : '';
+                        if ($code !== '') {
+                            $codes[] = $code;
+                        }
+                    }
+                }
+            } catch (\Throwable $e) {
+                $codes = [];
+            }
+            if ($codes) {
+                $stash['validation_codes'] = array_values(array_unique($codes));
+            }
             $stash['success'] = (bool)($object->success ?? false);
         }
         $this->context->stashGatewayResult($stash);
