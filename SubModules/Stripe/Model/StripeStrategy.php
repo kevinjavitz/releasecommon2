@@ -17,6 +17,7 @@ use SalesIgniter\Common\Model\Payment\OffSession\ConfirmsOnSessionInterface;
 use SalesIgniter\Common\Model\Payment\OffSession\Decline;
 use SalesIgniter\Common\Model\Payment\OffSession\MitContext;
 use SalesIgniter\Common\Model\Payment\OffSession\PaymentDeclinedException;
+use SalesIgniter\Common\Model\Payment\OffSession\RefundsUnplacedChargeInterface;
 use SalesIgniter\Common\Model\Payment\OffSession\StrategyInterface;
 use SalesIgniter\Common\Model\Payment\OffSession\SubjectSaverInterface;
 use StripeIntegration\Payments\Model\Checkout\Flow;
@@ -57,7 +58,7 @@ use StripeIntegration\Payments\Model\Config as StripeConfig;
  * setup:di:compile reads every constructor under SubModules/*, also on stores without Stripe, where this
  * sub-module is not registered (Test/Unit/Architecture/SubModulesCompileSafeTest).
  */
-class StripeStrategy implements StrategyInterface, CancelsUnplacedChargeInterface, ConfirmsOnSessionInterface
+class StripeStrategy implements StrategyInterface, CancelsUnplacedChargeInterface, ConfirmsOnSessionInterface, RefundsUnplacedChargeInterface
 {
     /** the Stripe.js the Stripe module loads (its view/frontend/requirejs-config.js) */
     public const STRIPE_JS = 'https://js.stripe.com/dahlia/stripe.js';
@@ -286,6 +287,37 @@ class StripeStrategy implements StrategyInterface, CancelsUnplacedChargeInterfac
         } catch (\Throwable $e) {
             // the next attempt finds a canceled PaymentIntent and charges anew
         }
+    }
+
+    public function refundUnplaced(ChargeSubjectInterface $subject): bool
+    {
+        $this->flow->creatingOrderFromCharge = null;
+        $data = $subject->getPaymentData();
+        $id = (string)($data['stripe_pending']['id'] ?? '');
+        if ($id === '') {
+            return true;
+        }
+        try {
+            $intent = $this->gateway->retrievePaymentIntent($id, $subject->getStoreId());
+            $status = (string)$intent->status;
+            if ($status === 'requires_capture') {
+                $status = (string)$this->gateway->cancelPaymentIntent($id, $subject->getStoreId())->status;
+            } elseif ($status === 'succeeded') {
+                $this->gateway->refundPaymentIntent($id, $subject->getOffSessionReference() . '-refund-unplaced', $subject->getStoreId());
+                $status = 'refunded';
+            }
+            if (!in_array($status, ['canceled', 'refunded'], true)) {
+                $this->logger->error('[sicommon] Stripe: the unplaced charge ' . $id . ' is ' . $status . ', not refunded');
+                return false;
+            }
+        } catch (\Throwable $e) {
+            $this->logger->error('[sicommon] Stripe: the unplaced charge ' . $id . ' could not be refunded: ' . $e->getMessage());
+            return false;
+        }
+        unset($data['stripe_pending']);
+        $subject->setPaymentData($data);
+
+        return true;
     }
 
     public function startOnSession(ChargeSubjectInterface $subject, float $amount, string $currency, ?string $previousId = null): array

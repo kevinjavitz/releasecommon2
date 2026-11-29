@@ -54,6 +54,10 @@ class PublicApiTest extends TestCase
                 "supports($s): bool",
                 "save($s): void",
             ]],
+            // 1.2.62: optional refund of a charge whose order never came (waiverdamage's deposit charges)
+            'RefundsUnplacedChargeInterface' => [O\RefundsUnplacedChargeInterface::class, true, [
+                "refundUnplaced($s): bool",
+            ]],
             // 1.2.62: optional on-session confirmation (waiverdamage's card hold confirm page, 3-D Secure)
             'ConfirmsOnSessionInterface' => [O\ConfirmsOnSessionInterface::class, true, [
                 "startOnSession($s, float \$amount, string \$currency, ?string \$previousId = null): array",

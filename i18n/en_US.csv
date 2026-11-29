@@ -129,3 +129,5 @@
 "Make this the live site","Make this the live site"
 "This is a staging site","This is a staging site"
 "Tick this on a private copy of your store where you test updates, never used for real orders. Leave it unticked on your live store. It applies when you save a key.","Tick this on a private copy of your store where you test updates, never used for real orders. Leave it unticked on your live store. It applies when you save a key."
+"That payment is not the one for %1.","That payment is not the one for %1."
+"The payment the customer confirmed can no longer be used. Please confirm it again.","The payment the customer confirmed can no longer be used. Please confirm it again."

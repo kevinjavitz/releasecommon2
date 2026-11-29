@@ -129,6 +129,16 @@ class StripeGateway
         return $this->client($storeId)->paymentIntents->cancel($id, []);
     }
 
+    /**
+     * Refund a captured PaymentIntent in full (a charge whose order never came, RefundsUnplacedChargeInterface).
+     *
+     * @return \Stripe\Refund
+     */
+    public function refundPaymentIntent(string $id, string $idempotencyKey, $storeId = null)
+    {
+        return $this->client($storeId)->refunds->create(['payment_intent' => $id], ['idempotency_key' => $idempotencyKey]);
+    }
+
     /** @return \Stripe\Charge */
     public function retrieveCharge(string $id, $storeId = null)
     {

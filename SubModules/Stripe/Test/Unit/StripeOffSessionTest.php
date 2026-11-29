@@ -338,6 +338,22 @@ class StripeOffSessionTest extends TestCase
         self::assertSame('pi_PAID', $paid->getPaymentData()['stripe_pending']['id'], 'a captured charge stays for reuse');
     }
 
+    /** waiverdamage review M2: a charge whose order never came is refunded (captured) or cancelled (uncaptured) */
+    public function testRefundUnplacedGivesTheMoneyBack(): void
+    {
+        $gateway = $this->createMock(StripeGateway::class);
+        $gateway->method('retrievePaymentIntent')->willReturnCallback(fn(string $id) => $this->intent(['id' => $id, 'status' => $id === 'pi_PAID' ? 'succeeded' : 'requires_capture']));
+        $gateway->expects($this->once())->method('refundPaymentIntent')->with('pi_PAID', 'sisub-7-2-refund-unplaced', 1);
+        $gateway->expects($this->once())->method('cancelPaymentIntent')->with('pi_AUTH', 1)->willReturn($this->intent(['id' => 'pi_AUTH', 'status' => 'canceled']));
+        $strategy = $this->holdStrategy($gateway, new Flow(), new MitContext());
+        foreach (['pi_PAID', 'pi_AUTH'] as $id) {
+            $s = $this->subject(['stripe_customer_id' => 'cus_T1', 'stripe_payment_method' => 'pm_T1', 'stripe_pending' => ['reference' => 'sisub-7-2', 'id' => $id, 'amount' => 3000]]);
+            self::assertTrue($strategy->refundUnplaced($s), $id);
+            self::assertArrayNotHasKey('stripe_pending', $s->getPaymentData(), $id);
+        }
+        self::assertTrue($strategy->refundUnplaced($this->subject([])), 'nothing taken: nothing to do');
+    }
+
     public function testTheOrderOnlyAuthorisesInsideAnAuthorizeOnlyRun(): void
     {
         $mit = new MitContext();
