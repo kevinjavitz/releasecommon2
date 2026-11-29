@@ -40,6 +40,11 @@ class StashTransactionResult
                 $stash['status'] = (string)($transaction->status ?? '');
                 $stash['gateway_rejection'] = (string)($transaction->gatewayRejectionReason ?? '');
                 $stash['text'] = (string)($transaction->processorResponseText ?? '');
+                // when the authorisation runs out (waiverdamage's deposit card hold renews before it); UTC
+                $expires = $transaction->authorizationExpiresAt ?? null;
+                if ($expires instanceof \DateTimeInterface) {
+                    $stash['authorization_expires_at'] = (new \DateTimeImmutable('@' . $expires->getTimestamp()))->format('Y-m-d H:i:s');
+                }
             }
             if (isset($object->message)) {
                 $stash['message'] = (string)$object->message;
