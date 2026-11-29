@@ -11,8 +11,10 @@ use Magento\Framework\ObjectManagerInterface;
 use Magento\Quote\Model\Quote;
 use Magento\Sales\Api\Data\OrderInterface;
 use Psr\Log\LoggerInterface;
+use SalesIgniter\Common\Model\Payment\OffSession\CancelsUnplacedChargeInterface;
 use SalesIgniter\Common\Model\Payment\OffSession\ChargeSubjectInterface;
 use SalesIgniter\Common\Model\Payment\OffSession\Decline;
+use SalesIgniter\Common\Model\Payment\OffSession\MitContext;
 use SalesIgniter\Common\Model\Payment\OffSession\PaymentDeclinedException;
 use SalesIgniter\Common\Model\Payment\OffSession\StrategyInterface;
 use SalesIgniter\Common\Model\Payment\OffSession\SubjectSaverInterface;
@@ -37,12 +39,18 @@ use StripeIntegration\Payments\Model\Config as StripeConfig;
  *   subject reference (payment_data.stripe_pending, saved at once through SubjectSaverInterface),
  *   never charged twice.
  *
+ * Authorise only (payment data key MitContext::AUTHORIZE_ONLY, waiverdamage's deposit card hold): the PaymentIntent
+ * is created with capture_method manual and must stop at requires_capture; Plugin\AuthorizeOnlyStripe makes the
+ * order authorise (not invoice) while MitContext::run() carries the same flag. The charge's capture_before is
+ * kept with stripe_pending and stashed as authorization_expires_at (UTC) once the order exists. If anything after
+ * configureQuote() fails, cancelUnplaced() cancels the authorisation (a captured charge is left for reuse).
+ *
  * The Stripe module's Checkout\Flow and Config are taken from the object manager by name in the constructor,
  * the same shared instances constructor injection gave, so no Stripe type is in the constructor:
  * setup:di:compile reads every constructor under SubModules/*, also on stores without Stripe, where this
  * sub-module is not registered (Test/Unit/Architecture/SubModulesCompileSafeTest).
  */
-class StripeStrategy implements StrategyInterface
+class StripeStrategy implements StrategyInterface, CancelsUnplacedChargeInterface
 {
     public const CODE = 'stripe';
     public const METHOD = 'stripe_payments';
@@ -57,9 +65,20 @@ class StripeStrategy implements StrategyInterface
     private $saver;
     /** @var LoggerInterface */
     private $logger;
+    /** @var ObjectManagerInterface */
+    private $objectManager;
+    /** @var MitContext|null */
+    private $mit;
 
-    public function __construct(StripeGateway $gateway, ObjectManagerInterface $objectManager, SubjectSaverInterface $saver, LoggerInterface $logger)
-    {
+    public function __construct(
+        StripeGateway $gateway,
+        ObjectManagerInterface $objectManager,
+        SubjectSaverInterface $saver,
+        LoggerInterface $logger,
+        ?MitContext $mit = null
+    ) {
+        $this->objectManager = $objectManager;
+        $this->mit = $mit;
         $this->gateway = $gateway;
         $this->flow = $objectManager->get(Flow::class);
         $this->stripeConfig = $objectManager->get(StripeConfig::class);
@@ -128,13 +147,17 @@ class StripeStrategy implements StrategyInterface
 
         $reference = $subject->getOffSessionReference();
         $data = $subject->getPaymentData();
+        $authorizeOnly = !empty($data[MitContext::AUTHORIZE_ONLY]);
+        // an authorisation must stay one; a charge may be anything Stripe counts as paid or paying
+        $accepted = $authorizeOnly ? ['requires_capture'] : ['succeeded', 'processing', 'requires_capture'];
         $pending = (array)($data['stripe_pending'] ?? []);
         $intent = null;
         if (($pending['reference'] ?? null) === $reference && !empty($pending['id'])) {
             // charged earlier for this reference but no order was placed: reuse that charge
             try {
                 $previous = $this->gateway->retrievePaymentIntent((string)$pending['id'], $subject->getStoreId());
-                if (in_array($previous->status, ['succeeded', 'processing', 'requires_capture'], true)
+                if (in_array($previous->status, $accepted, true)
+                    && ((string)($previous->capture_method ?? 'automatic') === 'manual') === $authorizeOnly
                     && abs((int)$previous->amount - (int)($pending['amount'] ?? -1)) === 0) {
                     $intent = $previous;
                 }
@@ -151,7 +174,8 @@ class StripeStrategy implements StrategyInterface
                 $subject->getOffSessionDescription(),
                 array_map('strval', $subject->getOffSessionMetadata()),
                 $reference . '-' . (int)$quote->getId(),
-                $subject->getStoreId()
+                $subject->getStoreId(),
+                $authorizeOnly
             );
         }
         $status = (string)$intent->status;
@@ -161,11 +185,18 @@ class StripeStrategy implements StrategyInterface
                 new Decline(Decline::ACTION_REQUIRED, 'authentication_required', (string)__('The card issuer asked the customer to confirm the payment.'))
             );
         }
-        if (!in_array($status, ['succeeded', 'processing', 'requires_capture'], true)) {
+        if (!in_array($status, $accepted, true)) {
+            if ($authorizeOnly && in_array($status, ['succeeded', 'processing'], true)) {
+                // never happens with capture_method manual; if it did, the money was taken: keep it for reuse
+                $this->logger->error('[sicommon] Stripe: an authorise-only PaymentIntent was captured: ' . $intent->id);
+            }
             $message = (string)($intent->last_payment_error->message ?? __('The payment was not completed.'));
             throw new PaymentDeclinedException(__('%1', $message), new Decline(Decline::SOFT, (string)($intent->last_payment_error->decline_code ?? $status), $message));
         }
         $data['stripe_pending'] = ['reference' => $reference, 'id' => (string)$intent->id, 'amount' => (int)$intent->amount];
+        if ($authorizeOnly) {
+            $data['stripe_pending']['capture_before'] = $this->captureBefore($intent, $subject->getStoreId());
+        }
         $subject->setPaymentData($data);
         $this->saver->save($subject);
         // the Stripe module records this charge on the order instead of charging again
@@ -187,6 +218,12 @@ class StripeStrategy implements StrategyInterface
         $this->flow->creatingOrderFromCharge = null;
         $data = $subject->getPaymentData();
         $intent = (string)($data['stripe_pending']['id'] ?? '');
+        $captureBefore = (int)($data['stripe_pending']['capture_before'] ?? 0);
+        if ($captureBefore > 0) {
+            // read by the consumer after run(), like Braintree's stash (UTC)
+            $mit = $this->mit();
+            $mit->stashGatewayResult(['authorization_expires_at' => gmdate('Y-m-d H:i:s', $captureBefore)] + $mit->gatewayResult());
+        }
         unset($data['stripe_pending']);
         $subject->setPaymentData($data);
         if ($intent === '') {
@@ -201,6 +238,56 @@ class StripeStrategy implements StrategyInterface
         } catch (\Throwable $e) {
             $this->logger->warning('[sicommon] Stripe: order number not written to ' . $intent . ': ' . $e->getMessage());
         }
+    }
+
+    public function cancelUnplaced(ChargeSubjectInterface $subject): void
+    {
+        $this->flow->creatingOrderFromCharge = null;
+        $data = $subject->getPaymentData();
+        $id = (string)($data['stripe_pending']['id'] ?? '');
+        if ($id === '' || empty($data[MitContext::AUTHORIZE_ONLY])) {
+            return;
+        }
+        try {
+            $intent = $this->gateway->cancelPaymentIntent($id, $subject->getStoreId());
+            if ((string)$intent->status !== 'canceled') {
+                $this->logger->error('[sicommon] Stripe: the unplaced authorisation ' . $id . ' is ' . $intent->status . ', not canceled');
+                return;
+            }
+        } catch (\Throwable $e) {
+            $this->logger->error('[sicommon] Stripe: the unplaced authorisation ' . $id . ' could not be cancelled: ' . $e->getMessage());
+            return;
+        }
+        unset($data['stripe_pending']);
+        $subject->setPaymentData($data);
+        try {
+            $this->saver->save($subject);
+        } catch (\Throwable $e) {
+            // the next attempt finds a canceled PaymentIntent and charges anew
+        }
+    }
+
+    /** Unix time the authorisation runs out (the charge's capture_before), 0 when Stripe does not say. */
+    private function captureBefore($intent, int $storeId): int
+    {
+        try {
+            $charge = $intent->latest_charge ?? null;
+            if (is_string($charge) && $charge !== '') {
+                $charge = $this->gateway->retrieveCharge($charge, $storeId);
+            }
+            return is_object($charge) ? (int)($charge->payment_method_details->card->capture_before ?? 0) : 0;
+        } catch (\Throwable $e) {
+            $this->logger->warning('[sicommon] Stripe: capture_before not read for ' . $intent->id . ': ' . $e->getMessage());
+            return 0;
+        }
+    }
+
+    private function mit(): MitContext
+    {
+        if ($this->mit === null) {
+            $this->mit = $this->objectManager->get(MitContext::class);
+        }
+        return $this->mit;
     }
 
     /**

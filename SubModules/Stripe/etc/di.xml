@@ -24,5 +24,11 @@
     </type>
     <type name="StripeIntegration\Payments\Model\Config">
         <plugin name="sicommon_stripe_save_card" type="SalesIgniter\Common\SubModules\Stripe\Plugin\SaveCardForOffSession"/>
+        <!-- MitContext::AUTHORIZE_ONLY: no automatic invoice on an order that only authorises -->
+        <plugin name="sicommon_stripe_no_invoice_authorize_only" type="SalesIgniter\Common\SubModules\Stripe\Plugin\NoInvoiceForAuthorizeOnly"/>
+    </type>
+    <!-- MitContext::AUTHORIZE_ONLY: the off-session order authorises (the PaymentIntent is capture_method manual) -->
+    <type name="StripeIntegration\Payments\Model\PaymentMethod">
+        <plugin name="sicommon_stripe_authorize_only" type="SalesIgniter\Common\SubModules\Stripe\Plugin\AuthorizeOnlyStripe"/>
     </type>
 </config>

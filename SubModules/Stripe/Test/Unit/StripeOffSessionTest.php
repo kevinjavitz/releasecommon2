@@ -253,4 +253,105 @@ class StripeOffSessionTest extends TestCase
         $during = new SaveCardForOffSession(new SavedCardRequirement([$provider]), $mit);
         $mit->run($this->subject([]), false, fn() => self::assertSame('on_session', $during->afterGetSetupFutureUsage($config, 'on_session', $quote)));
     }
+
+    // ---- MitContext::AUTHORIZE_ONLY (waiverdamage's deposit card hold) -----------------------------------
+
+    private function holdStrategy(StripeGateway $gateway, Flow $flow, MitContext $mit): StripeStrategy
+    {
+        $config = $this->createStub(StripeConfig::class);
+        $config->method('getConfigData')->willReturn('1');
+        $saver = $this->createStub(SubjectSaverInterface::class);
+        $saver->method('supports')->willReturn(true);
+        $om = $this->objectManager([Flow::class => $flow, StripeConfig::class => $config]);
+        return new StripeStrategy($gateway, $om, $saver, $this->createStub(LoggerInterface::class), $mit);
+    }
+
+    private function holdSubject(array $more = []): Subject
+    {
+        return $this->subject($more + ['strategy' => 'stripe', 'stripe_customer_id' => 'cus_T1', 'stripe_payment_method' => 'pm_T1', MitContext::AUTHORIZE_ONLY => true]);
+    }
+
+    public function testAuthorizeOnlyAsksForAManualCaptureAndStashesWhenItRunsOut(): void
+    {
+        $gateway = $this->createMock(StripeGateway::class);
+        $gateway->expects($this->once())->method('chargeOffSession')
+            ->with('cus_T1', 'pm_T1', 100.0, 'USD', $this->anything(), $this->anything(), 'sisub-7-2-55', 1, true)
+            ->willReturn($this->intent([
+                'id' => 'pi_HOLD', 'status' => 'requires_capture', 'capture_method' => 'manual', 'amount' => 10000,
+                'latest_charge' => ['id' => 'ch_HOLD', 'object' => 'charge', 'payment_method_details' => ['card' => ['capture_before' => 1796000000]]],
+            ]));
+        $flow = new Flow();
+        $mit = new MitContext();
+        $s = $this->holdSubject();
+        $strategy = $this->holdStrategy($gateway, $flow, $mit);
+        $strategy->configureQuote($s, $this->quote(100.0));
+        self::assertSame(1796000000, $s->getPaymentData()['stripe_pending']['capture_before']);
+        self::assertSame(['payment_intent' => 'pi_HOLD'], $flow->creatingOrderFromCharge);
+
+        $order = $this->createStub(\Magento\Sales\Api\Data\OrderInterface::class);
+        $order->method('getIncrementId')->willReturn('000000901');
+        $mit->run($s, true, function () use ($strategy, $s, $order) {
+            $strategy->afterOrderPlaced($s, $order);
+        }, [MitContext::AUTHORIZE_ONLY => true]);
+        self::assertSame(gmdate('Y-m-d H:i:s', 1796000000), $mit->gatewayResult()['authorization_expires_at']);
+        self::assertArrayNotHasKey('stripe_pending', $s->getPaymentData());
+    }
+
+    public function testAuthorizeOnlyRefusesAnIntentThatWasCaptured(): void
+    {
+        $gateway = $this->createStub(StripeGateway::class);
+        $gateway->method('chargeOffSession')->willReturn($this->intent(['id' => 'pi_CAP', 'status' => 'succeeded', 'amount' => 10000]));
+        $this->expectException(PaymentDeclinedException::class);
+        $this->holdStrategy($gateway, new Flow(), new MitContext())->configureQuote($this->holdSubject(), $this->quote(100.0));
+    }
+
+    public function testAuthorizeOnlyNeverReusesACapturedCharge(): void
+    {
+        $gateway = $this->createMock(StripeGateway::class);
+        $gateway->method('retrievePaymentIntent')->willReturn($this->intent(['id' => 'pi_PREV', 'status' => 'requires_capture', 'capture_method' => 'automatic', 'amount' => 10000]));
+        $gateway->expects($this->once())->method('chargeOffSession')
+            ->willReturn($this->intent(['id' => 'pi_NEW', 'status' => 'requires_capture', 'capture_method' => 'manual', 'amount' => 10000, 'latest_charge' => null]));
+        $s = $this->holdSubject(['stripe_pending' => ['reference' => 'sisub-7-2', 'id' => 'pi_PREV', 'amount' => 10000]]);
+        $this->holdStrategy($gateway, new Flow(), new MitContext())->configureQuote($s, $this->quote(100.0));
+        self::assertSame('pi_NEW', $s->getPaymentData()['stripe_pending']['id']);
+        self::assertSame(0, $s->getPaymentData()['stripe_pending']['capture_before'], 'no charge, no expiry: the consumer falls back');
+    }
+
+    public function testCancelUnplacedCancelsAnAuthorisationOnly(): void
+    {
+        $gateway = $this->createMock(StripeGateway::class);
+        $gateway->expects($this->once())->method('cancelPaymentIntent')->with('pi_HOLD', 1)
+            ->willReturn($this->intent(['id' => 'pi_HOLD', 'status' => 'canceled']));
+        $flow = new Flow();
+        $flow->creatingOrderFromCharge = ['payment_intent' => 'pi_HOLD'];
+        $s = $this->holdSubject(['stripe_pending' => ['reference' => 'sisub-7-2', 'id' => 'pi_HOLD', 'amount' => 10000]]);
+        $this->holdStrategy($gateway, $flow, new MitContext())->cancelUnplaced($s);
+        self::assertNull($flow->creatingOrderFromCharge, 'a later order in this process is not recorded from it');
+        self::assertArrayNotHasKey('stripe_pending', $s->getPaymentData());
+
+        $charge = $this->createMock(StripeGateway::class);
+        $charge->expects($this->never())->method('cancelPaymentIntent');
+        $paid = $this->subject(['stripe_customer_id' => 'cus_T1', 'stripe_payment_method' => 'pm_T1', 'stripe_pending' => ['reference' => 'sisub-7-2', 'id' => 'pi_PAID', 'amount' => 3000]]);
+        $this->holdStrategy($charge, new Flow(), new MitContext())->cancelUnplaced($paid);
+        self::assertSame('pi_PAID', $paid->getPaymentData()['stripe_pending']['id'], 'a captured charge stays for reuse');
+    }
+
+    public function testTheOrderOnlyAuthorisesInsideAnAuthorizeOnlyRun(): void
+    {
+        $mit = new MitContext();
+        $plugin = new \SalesIgniter\Common\SubModules\Stripe\Plugin\AuthorizeOnlyStripe($mit);
+        $invoicing = new \SalesIgniter\Common\SubModules\Stripe\Plugin\NoInvoiceForAuthorizeOnly($mit);
+        $method = $this->createStub(\StripeIntegration\Payments\Model\PaymentMethod::class);
+        $config = $this->createStub(StripeConfig::class);
+        self::assertSame('authorize_capture', $plugin->afterGetConfigPaymentAction($method, 'authorize_capture'));
+        self::assertTrue($invoicing->afterIsAutomaticInvoicingEnabled($config, true));
+        $s = $this->holdSubject();
+        $mit->run($s, true, function () use ($plugin, $invoicing, $method, $config) {
+            self::assertSame('authorize', $plugin->afterGetConfigPaymentAction($method, 'authorize_capture'));
+            self::assertFalse($invoicing->afterIsAutomaticInvoicingEnabled($config, true));
+        }, [MitContext::AUTHORIZE_ONLY => true]);
+        $mit->run($s, true, function () use ($plugin, $method) {
+            self::assertSame('authorize_capture', $plugin->afterGetConfigPaymentAction($method, 'authorize_capture'), 'a plain off-session charge still captures');
+        });
+    }
 }

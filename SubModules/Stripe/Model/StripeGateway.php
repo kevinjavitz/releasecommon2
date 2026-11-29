@@ -37,6 +37,10 @@ class StripeGateway
      * A merchant-initiated charge on a saved payment method: off_session + confirm, so Stripe flags it
      * as MIT and answers at once. A decline throws \Stripe\Exception\CardException.
      *
+     * $authorizeOnly (MitContext::AUTHORIZE_ONLY, waiverdamage's deposit card hold): capture_method manual, so the
+     * PaymentIntent stops at requires_capture (an authorisation, captured or cancelled later), with latest_charge
+     * expanded for its capture_before (when the authorisation runs out).
+     *
      * @param array<string, string> $metadata
      * @return \Stripe\PaymentIntent
      */
@@ -48,10 +52,11 @@ class StripeGateway
         string $description,
         array $metadata,
         string $idempotencyKey,
-        $storeId = null
+        $storeId = null,
+        bool $authorizeOnly = false
     ) {
         $client = $this->client($storeId);
-        return $client->paymentIntents->create([
+        $params = [
             'amount' => $this->helper->convertMagentoAmountToStripeAmount($amount, strtolower($currency)),
             'currency' => strtolower($currency),
             'customer' => $customerId,
@@ -60,7 +65,28 @@ class StripeGateway
             'confirm' => true,
             'description' => $description,
             'metadata' => $metadata,
-        ], ['idempotency_key' => $idempotencyKey]);
+        ];
+        if ($authorizeOnly) {
+            $params['capture_method'] = 'manual';
+            $params['expand'] = ['latest_charge'];
+        }
+        return $client->paymentIntents->create($params, ['idempotency_key' => $idempotencyKey]);
+    }
+
+    /**
+     * Cancel a PaymentIntent that is still uncaptured (an authorisation nobody will capture): Stripe releases it.
+     *
+     * @return \Stripe\PaymentIntent
+     */
+    public function cancelPaymentIntent(string $id, $storeId = null)
+    {
+        return $this->client($storeId)->paymentIntents->cancel($id, []);
+    }
+
+    /** @return \Stripe\Charge */
+    public function retrieveCharge(string $id, $storeId = null)
+    {
+        return $this->client($storeId)->charges->retrieve($id, []);
     }
 
     /** @return \Stripe\PaymentIntent */
