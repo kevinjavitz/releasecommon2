@@ -303,6 +303,10 @@ class StripeStrategy implements StrategyInterface, CancelsUnplacedChargeInterfac
                 $previous = $this->gateway->retrievePaymentIntent($previousId, $storeId);
                 if ($this->isThatPayment($previous, $customer, $amount, $currency, $authorizeOnly)
                     && (in_array((string)$previous->status, self::CONFIRMABLE, true) || in_array((string)$previous->status, $this->accepted($authorizeOnly), true))) {
+                    if ((string)$previous->status === 'requires_payment_method') {
+                        // after a failed bank check Stripe takes the card off the payment: the saved card goes back on
+                        $this->gateway->updatePaymentIntent((string)$previous->id, ['payment_method' => $method], $storeId);
+                    }
                     $intent = $previous;
                 }
             } catch (\Throwable $e) {
