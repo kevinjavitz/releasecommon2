@@ -54,6 +54,8 @@ class StripeStrategy implements StrategyInterface, CancelsUnplacedChargeInterfac
 {
     public const CODE = 'stripe';
     public const METHOD = 'stripe_payments';
+    /** marks the payment of an order placed authorise only (read by Plugin\QuietWebhooksForAuthorizeOnly) */
+    public const AUTHORIZE_ONLY_FLAG = 'sicommon_authorize_only';
 
     /** @var StripeGateway */
     private $gateway;
@@ -148,6 +150,9 @@ class StripeStrategy implements StrategyInterface, CancelsUnplacedChargeInterfac
         $reference = $subject->getOffSessionReference();
         $data = $subject->getPaymentData();
         $authorizeOnly = !empty($data[MitContext::AUTHORIZE_ONLY]);
+        if ($authorizeOnly) {
+            $payment->setAdditionalInformation(self::AUTHORIZE_ONLY_FLAG, 'true');
+        }
         // an authorisation must stay one; a charge may be anything Stripe counts as paid or paying
         $accepted = $authorizeOnly ? ['requires_capture'] : ['succeeded', 'processing', 'requires_capture'];
         $pending = (array)($data['stripe_pending'] ?? []);

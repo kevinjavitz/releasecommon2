@@ -31,4 +31,14 @@
     <type name="StripeIntegration\Payments\Model\PaymentMethod">
         <plugin name="sicommon_stripe_authorize_only" type="SalesIgniter\Common\SubModules\Stripe\Plugin\AuthorizeOnlyStripe"/>
     </type>
+    <!-- MitContext::AUTHORIZE_ONLY: the module's webhooks leave an authorise-only order to its owner -->
+    <type name="StripeIntegration\Payments\Model\Stripe\Event\ChargeSucceeded">
+        <plugin name="sicommon_stripe_quiet_webhooks" type="SalesIgniter\Common\SubModules\Stripe\Plugin\QuietWebhooksForAuthorizeOnly"/>
+    </type>
+    <type name="StripeIntegration\Payments\Model\Stripe\Event\ChargeCaptured">
+        <plugin name="sicommon_stripe_quiet_webhooks" type="SalesIgniter\Common\SubModules\Stripe\Plugin\QuietWebhooksForAuthorizeOnly"/>
+    </type>
+    <type name="StripeIntegration\Payments\Model\Stripe\Event\PaymentIntentCanceled">
+        <plugin name="sicommon_stripe_quiet_webhooks" type="SalesIgniter\Common\SubModules\Stripe\Plugin\QuietWebhooksForAuthorizeOnly"/>
+    </type>
 </config>

@@ -284,7 +284,9 @@ class StripeOffSessionTest extends TestCase
         $mit = new MitContext();
         $s = $this->holdSubject();
         $strategy = $this->holdStrategy($gateway, $flow, $mit);
-        $strategy->configureQuote($s, $this->quote(100.0));
+        $quote = $this->quote(100.0);
+        $strategy->configureQuote($s, $quote);
+        self::assertSame('true', $quote->getPayment()->getAdditionalInformation(StripeStrategy::AUTHORIZE_ONLY_FLAG), 'the order is marked authorise only (QuietWebhooksForAuthorizeOnly)');
         self::assertSame(1796000000, $s->getPaymentData()['stripe_pending']['capture_before']);
         self::assertSame(['payment_intent' => 'pi_HOLD'], $flow->creatingOrderFromCharge);
 
