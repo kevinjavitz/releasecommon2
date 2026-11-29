@@ -20,11 +20,19 @@ namespace SalesIgniter\Common\Model\Payment\OffSession;
  * then send the charge as unscheduled card-on-file (Braintree "unscheduled", Adyen
  * "UnscheduledCardOnFile") instead of recurring. A one-off later charge (a booking balance) runs
  * with true.
+ *
+ * Context key AUTHORIZE_ONLY (1.2.62, waiverdamage's deposit card hold): the order placed inside run() only
+ * AUTHORISES its total, whatever payment action the store set for the method. Plugin\OffSession\AuthorizeOnlyVault
+ * applies it to every Magento_Vault method (Braintree, Payflow Pro...); the consumer checks the order afterwards
+ * (an open authorisation, nothing paid) and treats anything else as a charge.
  */
 class MitContext
 {
     /** context key: true suppresses the new-order email of the order placed inside run() */
     public const SUPPRESS_ORDER_EMAIL = 'suppress_order_email';
+
+    /** context key: true makes the order placed inside run() authorise only (no capture) */
+    public const AUTHORIZE_ONLY = 'authorize_only';
 
     /** @var ChargeSubjectInterface|null */
     private $subject;
@@ -91,6 +99,12 @@ class MitContext
     public function suppressesOrderEmail(): bool
     {
         return $this->isActive() && (bool)$this->context(self::SUPPRESS_ORDER_EMAIL, false);
+    }
+
+    /** true when the order placed inside the current run() must only authorise its total */
+    public function authorizesOnly(): bool
+    {
+        return $this->isActive() && (bool)$this->context(self::AUTHORIZE_ONLY, false);
     }
 
     /** Called by a gateway plugin with the raw result of its last request (codes, statuses). */

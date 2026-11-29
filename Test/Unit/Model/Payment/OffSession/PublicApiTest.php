@@ -76,6 +76,7 @@ class PublicApiTest extends TestCase
                 'isVariableAmount(): bool',
                 'context(?string $key = null, $default = null)',
                 'suppressesOrderEmail(): bool',
+                'authorizesOnly(): bool',
                 'stashGatewayResult(array $result): void',
                 'gatewayResult(): array',
                 'clearGatewayResult(): void',
@@ -146,6 +147,7 @@ class PublicApiTest extends TestCase
     {
         self::assertSame('sicommon_off_session', O\StrategyInterface::PAYMENT_FLAG);
         self::assertSame('suppress_order_email', O\MitContext::SUPPRESS_ORDER_EMAIL);
+        self::assertSame('authorize_only', O\MitContext::AUTHORIZE_ONLY);
         self::assertSame(['sicommon_pay_token', 'pay_now', 'update_payment', 14], [O\TokenService::TABLE, O\TokenService::PURPOSE_PAY_NOW, O\TokenService::PURPOSE_UPDATE_PAYMENT, O\TokenService::DEFAULT_DAYS]);
         self::assertSame('sicommon_restore_quote_id', O\CartHandOff::RESTORE_FIELD);
         self::assertSame(['hard', 'soft', 'action_required', 'config'], [O\Decline::HARD, O\Decline::SOFT, O\Decline::ACTION_REQUIRED, O\Decline::CONFIG]);

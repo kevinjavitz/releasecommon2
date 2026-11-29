@@ -40,4 +40,8 @@
             <argument name="checkoutSession" xsi:type="object">Magento\Checkout\Model\Session\Proxy</argument>
         </arguments>
     </type>
+    <!-- MitContext::AUTHORIZE_ONLY: a saved-card charge inside MitContext::run() only authorises (1.2.62) -->
+    <type name="Magento\Vault\Model\Method\Vault">
+        <plugin name="sicommon_offsession_authorize_only" type="SalesIgniter\Common\Plugin\OffSession\AuthorizeOnlyVault"/>
+    </type>
 </config>
