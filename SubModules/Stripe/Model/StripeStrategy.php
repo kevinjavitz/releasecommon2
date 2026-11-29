@@ -13,6 +13,7 @@ use Magento\Sales\Api\Data\OrderInterface;
 use Psr\Log\LoggerInterface;
 use SalesIgniter\Common\Model\Payment\OffSession\CancelsUnplacedChargeInterface;
 use SalesIgniter\Common\Model\Payment\OffSession\ChargeSubjectInterface;
+use SalesIgniter\Common\Model\Payment\OffSession\ConfirmsOnSessionInterface;
 use SalesIgniter\Common\Model\Payment\OffSession\Decline;
 use SalesIgniter\Common\Model\Payment\OffSession\MitContext;
 use SalesIgniter\Common\Model\Payment\OffSession\PaymentDeclinedException;
@@ -45,13 +46,24 @@ use StripeIntegration\Payments\Model\Config as StripeConfig;
  * kept with stripe_pending and stashed as authorization_expires_at (UTC) once the order exists. If anything after
  * configureQuote() fails, cancelUnplaced() cancels the authorisation (a captured charge is left for reuse).
  *
+ * On-session (ConfirmsOnSessionInterface, 1.2.62): for a card whose bank asks for the customer (3-D Secure), the
+ * consumer's page starts a PaymentIntent that is not confirmed (startOnSession(): client secret + publishable key for
+ * Stripe.js confirmCardPayment()), the customer confirms it there, and adoptOnSession() puts it in stripe_pending with
+ * on_session set: configureQuote() then records it like a reused charge, checked against the quote (amount, currency,
+ * customer, capture method), and throws ACTION_REQUIRED instead of charging off-session when it cannot be used.
+ *
  * The Stripe module's Checkout\Flow and Config are taken from the object manager by name in the constructor,
  * the same shared instances constructor injection gave, so no Stripe type is in the constructor:
  * setup:di:compile reads every constructor under SubModules/*, also on stores without Stripe, where this
  * sub-module is not registered (Test/Unit/Architecture/SubModulesCompileSafeTest).
  */
-class StripeStrategy implements StrategyInterface, CancelsUnplacedChargeInterface
+class StripeStrategy implements StrategyInterface, CancelsUnplacedChargeInterface, ConfirmsOnSessionInterface
 {
+    /** the Stripe.js the Stripe module loads (its view/frontend/requirejs-config.js) */
+    public const STRIPE_JS = 'https://js.stripe.com/dahlia/stripe.js';
+    /** PaymentIntent states in which the customer can still confirm it */
+    private const CONFIRMABLE = ['requires_payment_method', 'requires_confirmation', 'requires_action'];
+
     public const CODE = 'stripe';
     public const METHOD = 'stripe_payments';
     /** marks the payment of an order placed authorise only (read by Plugin\QuietWebhooksForAuthorizeOnly) */
@@ -157,7 +169,10 @@ class StripeStrategy implements StrategyInterface, CancelsUnplacedChargeInterfac
         $accepted = $authorizeOnly ? ['requires_capture'] : ['succeeded', 'processing', 'requires_capture'];
         $pending = (array)($data['stripe_pending'] ?? []);
         $intent = null;
-        if (($pending['reference'] ?? null) === $reference && !empty($pending['id'])) {
+        if (!empty($pending['on_session'])) {
+            // a payment the customer confirmed (adoptOnSession()): that one or nothing, never a second charge
+            $intent = $this->onSessionIntent($pending, $reference, $customer, $quote, $accepted, $authorizeOnly, $subject->getStoreId());
+        } elseif (($pending['reference'] ?? null) === $reference && !empty($pending['id'])) {
             // charged earlier for this reference but no order was placed: reuse that charge
             try {
                 $previous = $this->gateway->retrievePaymentIntent((string)$pending['id'], $subject->getStoreId());
@@ -198,7 +213,8 @@ class StripeStrategy implements StrategyInterface, CancelsUnplacedChargeInterfac
             $message = (string)($intent->last_payment_error->message ?? __('The payment was not completed.'));
             throw new PaymentDeclinedException(__('%1', $message), new Decline(Decline::SOFT, (string)($intent->last_payment_error->decline_code ?? $status), $message));
         }
-        $data['stripe_pending'] = ['reference' => $reference, 'id' => (string)$intent->id, 'amount' => (int)$intent->amount];
+        $data['stripe_pending'] = ['reference' => $reference, 'id' => (string)$intent->id, 'amount' => (int)$intent->amount]
+            + (!empty($pending['on_session']) ? ['on_session' => true] : []);
         if ($authorizeOnly) {
             $data['stripe_pending']['capture_before'] = $this->captureBefore($intent, $subject->getStoreId());
         }
@@ -270,6 +286,146 @@ class StripeStrategy implements StrategyInterface, CancelsUnplacedChargeInterfac
         } catch (\Throwable $e) {
             // the next attempt finds a canceled PaymentIntent and charges anew
         }
+    }
+
+    public function startOnSession(ChargeSubjectInterface $subject, float $amount, string $currency, ?string $previousId = null): array
+    {
+        [$customer, $method] = $this->resolve($subject);
+        if ($customer === '' || $method === '') {
+            $message = (string)__('No saved card at Stripe. Please pay and save a card.');
+            throw new PaymentDeclinedException(__('%1', $message), new Decline(Decline::CONFIG, 'no_saved_card', $message));
+        }
+        $storeId = $subject->getStoreId();
+        $authorizeOnly = !empty($subject->getPaymentData()[MitContext::AUTHORIZE_ONLY]);
+        $intent = null;
+        if ($previousId !== null && $previousId !== '') {
+            try {
+                $previous = $this->gateway->retrievePaymentIntent($previousId, $storeId);
+                if ($this->isThatPayment($previous, $customer, $amount, $currency, $authorizeOnly)
+                    && (in_array((string)$previous->status, self::CONFIRMABLE, true) || in_array((string)$previous->status, $this->accepted($authorizeOnly), true))) {
+                    $intent = $previous;
+                }
+            } catch (\Throwable $e) {
+                $intent = null;
+            }
+        }
+        if ($intent === null) {
+            $intent = $this->gateway->createOnSession(
+                $customer,
+                $method,
+                $amount,
+                $currency,
+                $subject->getOffSessionDescription(),
+                array_map('strval', $subject->getOffSessionMetadata()) + ['on_session' => '1'],
+                $subject->getOffSessionReference() . '-on-session' . ($previousId ? '-after-' . $previousId : ''),
+                $storeId,
+                $authorizeOnly
+            );
+        }
+
+        return [
+            'id' => (string)$intent->id,
+            'confirmed' => in_array((string)$intent->status, $this->accepted($authorizeOnly), true),
+            'gateway' => self::CODE,
+            'script' => self::STRIPE_JS,
+            'publishable_key' => $this->gateway->publishableKey($storeId),
+            'client_secret' => (string)$intent->client_secret,
+        ];
+    }
+
+    public function adoptOnSession(ChargeSubjectInterface $subject, string $id, float $amount, string $currency): void
+    {
+        [$customer] = $this->resolve($subject);
+        $data = $subject->getPaymentData();
+        $authorizeOnly = !empty($data[MitContext::AUTHORIZE_ONLY]);
+        try {
+            $intent = $this->gateway->retrievePaymentIntent($id, $subject->getStoreId());
+        } catch (\Throwable $e) {
+            $message = (string)__('Stripe could not be reached: %1', $e->getMessage());
+            throw new PaymentDeclinedException(__('%1', $message), new Decline(Decline::SOFT, 'unreachable', $message));
+        }
+        if (!$this->isThatPayment($intent, $customer, $amount, $currency, $authorizeOnly)) {
+            $message = (string)__('That payment is not the one for %1.', $subject->getOffSessionReference());
+            throw new PaymentDeclinedException(__('%1', $message), new Decline(Decline::CONFIG, 'not_this_payment', $message));
+        }
+        $status = (string)$intent->status;
+        if (in_array($status, self::CONFIRMABLE, true)) {
+            $message = (string)__('The card issuer asked the customer to confirm the payment.');
+            throw new PaymentDeclinedException(__('%1', $message), new Decline(Decline::ACTION_REQUIRED, 'authentication_required', $message));
+        }
+        if (!in_array($status, $this->accepted($authorizeOnly), true)) {
+            $message = (string)($intent->last_payment_error->message ?? __('The payment was not completed.'));
+            throw new PaymentDeclinedException(__('%1', $message), new Decline(Decline::SOFT, $status, $message));
+        }
+        $data['stripe_pending'] = [
+            'reference' => $subject->getOffSessionReference(),
+            'id' => (string)$intent->id,
+            'amount' => (int)$intent->amount,
+            'on_session' => true,
+        ];
+        $subject->setPaymentData($data);
+    }
+
+    public function cancelOnSession(string $id, int $storeId): bool
+    {
+        try {
+            $intent = $this->gateway->retrievePaymentIntent($id, $storeId);
+            $status = (string)$intent->status;
+            if ($status === 'canceled') {
+                return true;
+            }
+            if (!in_array($status, array_merge(self::CONFIRMABLE, ['requires_capture']), true)) {
+                return false;
+            }
+            return (string)$this->gateway->cancelPaymentIntent($id, $storeId)->status === 'canceled';
+        } catch (\Throwable $e) {
+            $this->logger->warning('[sicommon] Stripe: the on-session payment ' . $id . ' was not cancelled: ' . $e->getMessage());
+            return false;
+        }
+    }
+
+    /** @return string[] the PaymentIntent states that count as done: an authorisation must stay one */
+    private function accepted(bool $authorizeOnly): array
+    {
+        return $authorizeOnly ? ['requires_capture'] : ['succeeded', 'processing', 'requires_capture'];
+    }
+
+    /** the subject's customer, the amount in the currency, a manual capture exactly when it authorises only */
+    private function isThatPayment($intent, string $customer, float $amount, string $currency, bool $authorizeOnly): bool
+    {
+        $intentCustomer = is_object($intent->customer ?? null) ? (string)$intent->customer->id : (string)($intent->customer ?? '');
+
+        return $customer !== '' && $intentCustomer === $customer
+            && strtolower((string)$intent->currency) === strtolower($currency)
+            && (int)$intent->amount === $this->gateway->stripeAmount($amount, $currency)
+            && (((string)($intent->capture_method ?? 'automatic')) === 'manual') === $authorizeOnly;
+    }
+
+    /**
+     * stripe_pending from adoptOnSession(): the confirmed PaymentIntent, checked again against this quote.
+     *
+     * @param array<string, mixed> $pending
+     * @param string[] $accepted
+     * @throws PaymentDeclinedException ACTION_REQUIRED when it cannot be used (never falls back to an off-session charge)
+     */
+    private function onSessionIntent(array $pending, string $reference, string $customer, Quote $quote, array $accepted, bool $authorizeOnly, int $storeId)
+    {
+        $intent = null;
+        if (($pending['reference'] ?? null) === $reference && !empty($pending['id'])) {
+            try {
+                $intent = $this->gateway->retrievePaymentIntent((string)$pending['id'], $storeId);
+            } catch (\Throwable $e) {
+                $intent = null;
+            }
+        }
+        if ($intent === null
+            || !in_array((string)$intent->status, $accepted, true)
+            || !$this->isThatPayment($intent, $customer, (float)$quote->getGrandTotal(), (string)$quote->getQuoteCurrencyCode(), $authorizeOnly)) {
+            $message = (string)__('The payment the customer confirmed can no longer be used. Please confirm it again.');
+            throw new PaymentDeclinedException(__('%1', $message), new Decline(Decline::ACTION_REQUIRED, 'on_session_unusable', $message));
+        }
+
+        return $intent;
     }
 
     /** Unix time the authorisation runs out (the charge's capture_before), 0 when Stripe does not say. */

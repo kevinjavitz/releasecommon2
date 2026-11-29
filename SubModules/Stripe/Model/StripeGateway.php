@@ -74,6 +74,52 @@ class StripeGateway
     }
 
     /**
+     * The same payment taken with the customer present (ConfirmsOnSessionInterface): created NOT confirmed, for
+     * Stripe.js confirmCardPayment() on the page (3-D Secure when the bank asks). Cards only, so Stripe.js needs no
+     * return URL. $authorizeOnly: capture_method manual, as for chargeOffSession().
+     *
+     * @param array<string, string> $metadata
+     * @return \Stripe\PaymentIntent
+     */
+    public function createOnSession(
+        string $customerId,
+        string $paymentMethodId,
+        float $amount,
+        string $currency,
+        string $description,
+        array $metadata,
+        string $idempotencyKey,
+        $storeId = null,
+        bool $authorizeOnly = false
+    ) {
+        $params = [
+            'amount' => $this->stripeAmount($amount, $currency),
+            'currency' => strtolower($currency),
+            'customer' => $customerId,
+            'payment_method' => $paymentMethodId,
+            'payment_method_types' => ['card'],
+            'description' => $description,
+            'metadata' => $metadata,
+        ];
+        if ($authorizeOnly) {
+            $params['capture_method'] = 'manual';
+        }
+        return $this->client($storeId)->paymentIntents->create($params, ['idempotency_key' => $idempotencyKey]);
+    }
+
+    /** $amount in Stripe's minor units for $currency (zero-decimal currencies as they are) */
+    public function stripeAmount(float $amount, string $currency): int
+    {
+        return (int)$this->helper->convertMagentoAmountToStripeAmount($amount, strtolower($currency));
+    }
+
+    /** the store's publishable key (the mode the Stripe module is set to), for Stripe.js */
+    public function publishableKey($storeId = null): string
+    {
+        return (string)$this->config->getPublishableKey(null, $storeId);
+    }
+
+    /**
      * Cancel a PaymentIntent that is still uncaptured (an authorisation nobody will capture): Stripe releases it.
      *
      * @return \Stripe\PaymentIntent

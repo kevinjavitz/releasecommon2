@@ -54,6 +54,12 @@ class PublicApiTest extends TestCase
                 "supports($s): bool",
                 "save($s): void",
             ]],
+            // 1.2.62: optional on-session confirmation (waiverdamage's card hold confirm page, 3-D Secure)
+            'ConfirmsOnSessionInterface' => [O\ConfirmsOnSessionInterface::class, true, [
+                "startOnSession($s, float \$amount, string \$currency, ?string \$previousId = null): array",
+                "adoptOnSession($s, string \$id, float \$amount, string \$currency): void",
+                'cancelOnSession(string $id, int $storeId): bool',
+            ]],
             'StrategyPool' => [O\StrategyPool::class, false, [
                 'has(string $code): bool',
                 'get(string $code): SalesIgniter\Common\Model\Payment\OffSession\StrategyInterface',
