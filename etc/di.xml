@@ -44,4 +44,8 @@
     <type name="Magento\Vault\Model\Method\Vault">
         <plugin name="sicommon_offsession_authorize_only" type="SalesIgniter\Common\Plugin\OffSession\AuthorizeOnlyVault"/>
     </type>
+    <!-- the same for Payment Gateway facades (TokenBase: Authorize.Net CIM, CyberSource) -->
+    <type name="Magento\Payment\Model\Method\Adapter">
+        <plugin name="sicommon_offsession_authorize_only_adapter" type="SalesIgniter\Common\Plugin\OffSession\AuthorizeOnlyAdapter"/>
+    </type>
 </config>

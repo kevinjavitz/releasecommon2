@@ -27,4 +27,8 @@
     <type name="ParadoxLabs\Authnetcim\Model\Gateway">
         <plugin name="sicommon_authnetcim_mit" type="SalesIgniter\Common\SubModules\TokenBase\Plugin\AuthnetcimMit"/>
     </type>
+    <!-- an order placed authorise-only (deposit card hold) is captured once: no re-authorisation of the rest -->
+    <type name="ParadoxLabs\TokenBase\Model\AbstractMethod">
+        <plugin name="sicommon_tokenbase_single_capture" type="SalesIgniter\Common\SubModules\TokenBase\Plugin\SingleCaptureTokenBase"/>
+    </type>
 </config>

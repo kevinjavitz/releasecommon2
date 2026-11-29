@@ -27,6 +27,11 @@ use SalesIgniter\Common\Model\Payment\OffSession\StrategyInterface;
  * is_subscription_generated = 1, which makes TokenBase skip the CVV and send the gateway's recurring
  * flags (Authorize.Net recurringBilling; CyberSource merchant-initiated recurring). Synchronous.
  *
+ * Authorise only (payment data key MitContext::AUTHORIZE_ONLY, waiverdamage's deposit card hold): the order
+ * authorises through Plugin\OffSession\AuthorizeOnlyAdapter, and the payment is marked AUTHORIZE_ONLY_FLAG so
+ * that its later capture is ONE capture: Plugin\SingleCaptureTokenBase turns "Reauthorize on Partial Invoice" off
+ * for it (TokenBase would otherwise put a new authorisation on the card for whatever was not captured).
+ *
  * TokenBase's CardRepositoryInterface is taken from the object manager by name in the constructor, the same
  * shared instance constructor injection gave, so no TokenBase type is in the constructor: setup:di:compile
  * reads every constructor under SubModules/*, also on stores without TokenBase, where this sub-module is not
@@ -35,6 +40,9 @@ use SalesIgniter\Common\Model\Payment\OffSession\StrategyInterface;
 class TokenBaseStrategy implements StrategyInterface
 {
     public const CODE = 'tokenbase';
+
+    /** payment additional information of an order placed authorise-only: captured once, never re-authorised */
+    public const AUTHORIZE_ONLY_FLAG = 'sicommon_authorize_only';
 
     /** @var CardRepositoryInterface */
     private $cards;
@@ -113,6 +121,9 @@ class TokenBaseStrategy implements StrategyInterface
         ]);
         $payment->setAdditionalInformation('is_subscription_generated', 1);
         $payment->setAdditionalInformation(self::PAYMENT_FLAG, 'true');
+        if (!empty($subject->getPaymentData()[\SalesIgniter\Common\Model\Payment\OffSession\MitContext::AUTHORIZE_ONLY])) {
+            $payment->setAdditionalInformation(self::AUTHORIZE_ONLY_FLAG, 'true');
+        }
     }
 
     public function isAsync(ChargeSubjectInterface $subject): bool

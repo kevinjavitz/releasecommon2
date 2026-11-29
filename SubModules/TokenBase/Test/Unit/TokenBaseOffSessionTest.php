@@ -28,6 +28,8 @@ use SalesIgniter\Common\SubModules\TokenBase\Model\DeclineMapper;
 use SalesIgniter\Common\SubModules\TokenBase\Model\TokenBaseStrategy;
 use SalesIgniter\Common\SubModules\TokenBase\Observer\SaveCardForOffSession;
 use SalesIgniter\Common\SubModules\TokenBase\Plugin\AuthnetcimMit;
+use SalesIgniter\Common\SubModules\TokenBase\Plugin\SingleCaptureTokenBase;
+use ParadoxLabs\TokenBase\Model\AbstractMethod;
 use SalesIgniter\Common\Test\Unit\Model\Payment\OffSession\Fixture\Subject;
 
 /**
@@ -113,6 +115,48 @@ class TokenBaseOffSessionTest extends TestCase
         $quote->method('getPayment')->willReturn($payment);
         $this->strategy($this->card([]))->configureQuote($this->subject(), $quote);
         self::assertSame(1, $payment->getAdditionalInformation('is_subscription_generated'), 'TokenBase\'s own "no CVV, recurring" flag');
+        self::assertNull($payment->getAdditionalInformation(TokenBaseStrategy::AUTHORIZE_ONLY_FLAG), 'a normal charge is captured as TokenBase always did');
+    }
+
+    public function testAnAuthoriseOnlyChargeMarksThePaymentForOneCapture(): void
+    {
+        $payment = $this->getMockBuilder(QuotePayment::class)->disableOriginalConstructor()->onlyMethods(['importData', 'setQuote'])->getMock();
+        $quote = $this->getMockBuilder(Quote::class)->disableOriginalConstructor()->onlyMethods(['getPayment'])->getMock();
+        $quote->method('getPayment')->willReturn($payment);
+        $subject = $this->subject(['strategy' => 'tokenbase', 'tokenbase_card_id' => 12, MitContext::AUTHORIZE_ONLY => true]);
+        $this->strategy($this->card([]))->configureQuote($subject, $quote);
+        self::assertSame('true', $payment->getAdditionalInformation(TokenBaseStrategy::AUTHORIZE_ONLY_FLAG));
+    }
+
+    public function testAnAuthoriseOnlyOrderIsCapturedWithoutReauthorisingTheRest(): void
+    {
+        $plugin = new SingleCaptureTokenBase();
+        $method = $this->createStub(AbstractMethod::class);
+        $seen = [];
+        $proceed = function ($payment, $amount) use ($plugin, $method, &$seen) {
+            $seen[] = [
+                $plugin->afterGetConfigData($method, '1', 'reauthorize_partial_invoice', 1),
+                $plugin->afterGetConfigData($method, 'authorize_capture', 'payment_action'),
+            ];
+            return $method;
+        };
+        $held = $this->getMockBuilder(OrderPayment::class)->disableOriginalConstructor()->onlyMethods([])->getMock();
+        $held->setAdditionalInformation(TokenBaseStrategy::AUTHORIZE_ONLY_FLAG, 'true');
+        $other = $this->getMockBuilder(OrderPayment::class)->disableOriginalConstructor()->onlyMethods([])->getMock();
+
+        self::assertSame($method, $plugin->aroundCapture($method, $proceed, $held, 30.0));
+        $plugin->aroundCapture($method, $proceed, $other, 30.0);
+        self::assertSame([[0, 'authorize_capture'], ['1', 'authorize_capture']], $seen, 'only the hold order\'s capture turns re-authorisation off');
+        self::assertSame('1', $plugin->afterGetConfigData($method, '1', 'reauthorize_partial_invoice'), 'outside the capture: the store setting');
+
+        $failing = function () use ($plugin, $method) {
+            throw new \RuntimeException('declined');
+        };
+        try {
+            $plugin->aroundCapture($method, $failing, $held, 30.0);
+        } catch (\RuntimeException $e) {
+        }
+        self::assertSame('1', $plugin->afterGetConfigData($method, '1', 'reauthorize_partial_invoice'), 'a failed capture leaves nothing switched off');
     }
 
     public function testAuthorizeNetOffSessionChargesAreMerchantInitiated(): void
