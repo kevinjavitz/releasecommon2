@@ -28,7 +28,7 @@ class name, so its own code, add-ons and generated interceptors are unaffected.
 `Test/Unit/Setup/ModuleRemoval/{DbSchemaReader,SystemConfigReader}Test` read releaserental2's real
 files through the component registrar and skip where rental is not installed. 138 unit tests.
 
-## Live and staging site (1.2.61, pending)
+## Live and staging site (1.2.61, released 2026-12-01)
 
 A licence sold as 1 site covers 1 live site and 1 staging site (rentalbookingsoftware.com's si-site-roles, 2026-11-13).
 The store labels each address on a licence (live, staging, or local: not counted) and says so in its answers.
